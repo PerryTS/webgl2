@@ -129,8 +129,12 @@ export class WebGLTexture {
   anisotropy = 1;
   immutable = false;
   batch = -1;
+  /** Bumped when the GPU texture is made again; pgen when a parameter changes. */
   gen = 0;
+  pgen = 0;
   views: Map<string, any> = new Map();
+  /** Bind groups that hold it, dropped with it. */
+  groupKeys: string[] = [];
   deleted = false;
 }
 
@@ -160,6 +164,9 @@ export class WebGLFramebuffer {
   drawBuffers: number[] = [GL.COLOR_ATTACHMENT0];
   readBuffer = GL.COLOR_ATTACHMENT0;
   deleted = false;
+  /** Bumped when an attachment or the draw buffers change. */
+  version = 0;
+  cache: { version: number; gens: number[]; target: Target } | null = null;
 }
 
 export class WebGLShader {
@@ -180,13 +187,65 @@ interface UniformInfo {
   count: number;
   stride: number;
   columnStride: number;
+  /** Worked out at link: 0 float, 1 int or uint, 2 bool; components, columns, rows. */
+  kind: number;
+  comps: number;
+  cols: number;
+  rows: number;
+}
+
+interface VAttr {
+  location: number;
+  cols: number;
+  comps: number;
+  intShader: boolean;
+}
+
+interface VTex {
+  name: string;
+  type: string;
+  textureBinding: number;
+  samplerBinding: number;
+  target: number;
+  shadow: boolean;
 }
 
 interface Variant {
+  id: number;
+  points: boolean;
   t: any;
   vs: any;
   fs: any;
   layouts: Map<string, any>;
+  attrs: VAttr[];
+  texs: VTex[];
+  /** Bytes of the uniform block, and what a draw takes of the ring. */
+  ringSize: number;
+  ringAlloc: number;
+  /** The last pipeline and bind group, with what they were made for. */
+  pc: { sv: number; slots: string; fmt: string; layout: string; topology: string; iformat: string; pipe: any } | null;
+  group: any;
+  groupTarget: string;
+  layoutKey: string;
+  pl: any;
+  sig: number[];
+}
+
+interface Slot {
+  gpu: any;
+  offset: number;
+  stride: number;
+  step: string;
+  attributes: { shaderLocation: number; format: string | null; offset: number }[];
+}
+
+interface VertexSlots {
+  variant: Variant;
+  version: number;
+  epoch: number;
+  slots: Slot[];
+  key: string;
+  buffers: WebGLBuffer[];
 }
 
 export class WebGLProgram {
@@ -201,6 +260,7 @@ export class WebGLProgram {
   data: ArrayBuffer = new ArrayBuffer(16);
   f32: Float32Array = new Float32Array(this.data);
   i32: Int32Array = new Int32Array(this.data);
+  u8: Uint8Array = new Uint8Array(this.data);
   uniforms: UniformInfo[] = [];
   /** Sampler uniforms: name → texture unit. */
   units: Map<string, number> = new Map();
@@ -258,6 +318,9 @@ export class WebGLVertexArrayObject {
   attribs: Attrib[] = [];
   elements: WebGLBuffer | null = null;
   deleted = false;
+  /** Bumped when an attribute or the element buffer changes. */
+  version = 0;
+  cache: VertexSlots | null = null;
   constructor() {
     for (let i = 0; i < 16; i++) {
       this.attribs.push({ enabled: false, buffer: null, size: 4, type: GL.FLOAT, normalized: false, integer: false, stride: 0, offset: 0, divisor: 0 });
@@ -267,6 +330,7 @@ export class WebGLVertexArrayObject {
 
 export class WebGLSampler {
   id = nextId++;
+  gen = 0;
   params: Map<number, number> = new Map();
   deleted = false;
 }
@@ -291,6 +355,8 @@ interface Target {
   width: number;
   height: number;
   samples: number;
+  /** Formats and sample count: what a pipeline depends on. */
+  fmtKey: string;
 }
 
 const GL_TYPES: Record<string, number> = {
@@ -348,6 +414,11 @@ const STENCIL_OP: Record<number, string> = {
 const WRAP: Record<number, string> = { [GL.REPEAT]: "repeat", [GL.CLAMP_TO_EDGE]: "clamp-to-edge", [GL.MIRRORED_REPEAT]: "mirror-repeat" };
 
 const UNIFORM_ALIGN = 256;
+
+/** What the current pass has been told already. */
+function freshCur(): any {
+  return { pipeline: null, vx: NaN, vy: 0, vw: 0, vh: 0, vn: 0, vf: 0, sx: -1, sy: 0, sw: 0, sh: 0, bc: [NaN, 0, 0, 0], stencilRef: -1, vb: [], vbo: [], ib: null, ibf: "" };
+}
 const RING_SIZE = 4 << 20;
 
 // Draws a texture over the whole target: presenting (flipped) and mipmaps.
@@ -385,7 +456,6 @@ struct C { color: vec4f, depth: f32 };
 `;
 
 export class WebGL2RenderingContext {
-  [key: string]: any;
   canvas: any;
   device: any;
   queue: any;
@@ -406,10 +476,22 @@ export class WebGL2RenderingContext {
   batch = 0;
   pendingClears: Map<string, { color: number[] | null; depth: number | null; stencil: number | null; target: Target }> = new Map();
   // Per-pass dynamic state already set.
-  cur = { pipeline: null as any, group: null as any, groupOffset: -1, viewport: "", scissor: "", blend: "", stencilRef: -1, vb: [] as any[], ib: null as any };
+  cur = freshCur();
+  /** Bumped by every change to state a pipeline is made from. */
+  sv = 1;
+  /** Bumped when a buffer's GPU object or a constant attribute changes. */
+  bufEpoch = 0;
+  /** GPU buffers to destroy once the commands that use them are submitted. */
+  transient: any[] = [];
+  offsetStrings: string[] = [];
+  sigScratch: number[] = [];
+  texScratch: WebGLTexture[] = [];
+  unitScratch: number[] = [];
+  defTarget: Target | null = null;
 
   ring: any;
   ringData: Uint8Array;
+  ringF32: Float32Array;
   ringCursor = 0;
   ringDirty = 0;
 
@@ -475,7 +557,6 @@ export class WebGL2RenderingContext {
   extensions: Map<string, any> = new Map();
 
   constructor(o: WebGL2Options) {
-    for (const k in GL) this[k] = (GL as any)[k];
     this.device = o.device;
     this.queue = o.queue;
     this.surface = o.surface ?? null;
@@ -511,10 +592,17 @@ export class WebGL2RenderingContext {
     this.pixelStore.set(GL.PACK_ALIGNMENT, 4);
     this.ring = deviceCreateBuffer(this.device, { size: RING_SIZE, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.ringData = new Uint8Array(RING_SIZE);
+    this.ringF32 = new Float32Array(this.ringData.buffer);
     this.resizeDefault();
   }
 
   // ─── Errors, context ──────────────────────────────────────────────
+
+  benchTmp(n: number): number {
+    let s = 0;
+    for (let i = 0; i < n; i++) if (this.isEnabled(i & 7)) s++;
+    return s;
+  }
 
   getError(): number {
     const e = this.err;
@@ -665,6 +753,8 @@ export class WebGL2RenderingContext {
       queueSubmit(this.queue, JSON.stringify([commandEncoderFinish(this.encoder)]));
       this.encoder = null;
     }
+    for (const b of this.transient) bufferDestroy(b);
+    this.transient = [];
     this.ringCursor = 0;
     this.batch++;
   }
@@ -715,7 +805,7 @@ export class WebGL2RenderingContext {
     this.pass = commandEncoderBeginRenderPass(this.enc(), desc);
     this.passKey = t.key;
     this.passTarget = t;
-    this.cur = { pipeline: null, group: null, groupOffset: -1, viewport: "", scissor: "", blend: "", stencilRef: -1, vb: [], ib: null };
+    this.cur = freshCur();
   }
 
   // ─── Default framebuffer ──────────────────────────────────────────
@@ -754,25 +844,50 @@ export class WebGL2RenderingContext {
   }
 
   defaultTarget(): Target {
-    return {
-      key: this.defaultKey(),
+    const key = this.defaultKey();
+    if (this.defTarget && this.defTarget.key === key) return this.defTarget;
+    const df = this.attrs.stencil ? "depth24plus-stencil8" : "depth24plus";
+    this.defTarget = {
+      key,
       colors: [{ view: textureCreateView(this.fbColor), format: "rgba8unorm", resolve: null }],
-      depth: this.fbDepth ? { view: textureCreateView(this.fbDepth), format: this.attrs.stencil ? "depth24plus-stencil8" : "depth24plus", stencil: this.attrs.stencil, hasDepth: true } : null,
+      depth: this.fbDepth ? { view: textureCreateView(this.fbDepth), format: df, stencil: this.attrs.stencil, hasDepth: true } : null,
       width: this.fbWidth,
       height: this.fbHeight,
       samples: 1,
+      fmtKey: `rgba8unorm|${this.fbDepth ? df : ""}|1`,
     };
+    return this.defTarget;
   }
 
   /** The target draws go to now. */
   drawTarget(): Target | null {
     const fb = this.drawFramebuffer;
     if (!fb) {
-      this.resizeDefault();
-      if (this.passTarget && this.passKey === this.defaultKey()) return this.passTarget;
+      if (this.canvas.width !== this.fbWidth || this.canvas.height !== this.fbHeight) this.resizeDefault();
       return this.defaultTarget();
     }
-    return this.framebufferTarget(fb, true);
+    // The same attachments, none of them made again: the target worked out last time.
+    const c = fb.cache;
+    if (c && c.version === fb.version) {
+      let same = true;
+      let i = 0;
+      for (const a of fb.attachments.values()) {
+        const g = a.texture ? a.texture.gen : a.renderbuffer ? a.renderbuffer.gen : -1;
+        if (c.gens[i] !== g) {
+          same = false;
+          break;
+        }
+        i++;
+      }
+      if (same && i === c.gens.length) return c.target;
+    }
+    const target = this.framebufferTarget(fb, true);
+    if (target) {
+      const gens: number[] = [];
+      for (const a of fb.attachments.values()) gens.push(a.texture ? a.texture.gen : a.renderbuffer ? a.renderbuffer.gen : -1);
+      fb.cache = { version: fb.version, gens, target };
+    }
+    return target;
   }
 
   attachmentView(a: Attachment): { view: any; format: string; width: number; height: number; samples: number; fmt: TexFormat; key: string } | null {
@@ -833,9 +948,8 @@ export class WebGL2RenderingContext {
       }
     }
     if (!width) return null;
-    // A pass is keyed by what it draws into, so draws to the same attachments share one.
-    if (this.passTarget && this.passKey === key) return this.passTarget;
-    return { key, colors, depth, width, height, samples };
+    const fmtKey = `${colors.map((c) => c.format).join(",")}|${depth ? depth.format : ""}|${samples}`;
+    return { key, colors, depth, width, height, samples, fmtKey };
   }
 
   /** Shows the default framebuffer in the surface (when there is one) and starts the next frame. */
@@ -932,10 +1046,16 @@ export class WebGL2RenderingContext {
   // ─── State ────────────────────────────────────────────────────────
 
   enable(cap: number): void {
-    this.caps.set(cap, true);
+    if (this.caps.get(cap) !== true) {
+      this.caps.set(cap, true);
+      this.sv++;
+    }
   }
   disable(cap: number): void {
-    this.caps.set(cap, false);
+    if (this.caps.get(cap) === true) {
+      this.caps.set(cap, false);
+      this.sv++;
+    }
   }
   isEnabled(cap: number): boolean {
     return this.caps.get(cap) ?? false;
@@ -960,38 +1080,47 @@ export class WebGL2RenderingContext {
     this.clearStencilValue = s;
   }
   colorMask(r: boolean, g: boolean, b: boolean, a: boolean): void {
+    this.sv++;
     this.colorMaskValue = [r, g, b, a];
   }
   depthFunc(f: number): void {
+    this.sv++;
     this.depthFuncValue = f;
   }
   depthMask(m: boolean): void {
+    this.sv++;
     this.depthMaskValue = m;
   }
   cullFace(m: number): void {
+    this.sv++;
     this.cullFaceValue = m;
   }
   frontFace(m: number): void {
+    this.sv++;
     this.frontFaceValue = m;
   }
   blendColor(r: number, g: number, b: number, a: number): void {
     this.blendColorValue = [r, g, b, a];
   }
   blendEquation(m: number): void {
+    this.sv++;
     this.blendEqRGB = m;
     this.blendEqA = m;
   }
   blendEquationSeparate(rgb: number, a: number): void {
+    this.sv++;
     this.blendEqRGB = rgb;
     this.blendEqA = a;
   }
   blendFunc(s: number, d: number): void {
+    this.sv++;
     this.blendSrcRGB = s;
     this.blendSrcA = s;
     this.blendDstRGB = d;
     this.blendDstA = d;
   }
   blendFuncSeparate(sr: number, dr: number, sa: number, da: number): void {
+    this.sv++;
     this.blendSrcRGB = sr;
     this.blendDstRGB = dr;
     this.blendSrcA = sa;
@@ -1001,6 +1130,7 @@ export class WebGL2RenderingContext {
     this.stencilFuncSeparate(GL.FRONT_AND_BACK, func, ref, mask);
   }
   stencilFuncSeparate(face: number, func: number, ref: number, mask: number): void {
+    this.sv++;
     for (const i of this.faces(face)) {
       this.stencil[i].func = func;
       this.stencil[i].ref = ref;
@@ -1011,6 +1141,7 @@ export class WebGL2RenderingContext {
     this.stencilOpSeparate(GL.FRONT_AND_BACK, fail, zfail, zpass);
   }
   stencilOpSeparate(face: number, fail: number, zfail: number, zpass: number): void {
+    this.sv++;
     for (const i of this.faces(face)) {
       this.stencil[i].fail = fail;
       this.stencil[i].zfail = zfail;
@@ -1021,12 +1152,14 @@ export class WebGL2RenderingContext {
     this.stencilMaskSeparate(GL.FRONT_AND_BACK, m);
   }
   stencilMaskSeparate(face: number, m: number): void {
+    this.sv++;
     for (const i of this.faces(face)) this.stencil[i].writeMask = m;
   }
   faces(face: number): number[] {
     return face === GL.FRONT ? [0] : face === GL.BACK ? [1] : [0, 1];
   }
   polygonOffset(factor: number, units: number): void {
+    this.sv++;
     this.polygonOffsetFactor = factor;
     this.polygonOffsetUnits = units;
   }
@@ -1103,8 +1236,7 @@ export class WebGL2RenderingContext {
       this.cur.stencilRef = this.clearStencilValue & 0xff;
     }
     renderPassDraw(this.pass, 3);
-    this.cur.pipeline = null;
-    this.cur.group = null;
+    this.cur = freshCur();
   }
 
   setViewportScissor(t: Target, fullViewport: boolean): void {
@@ -1114,10 +1246,10 @@ export class WebGL2RenderingContext {
     const vy = Math.max(-t.height, vp[1]);
     const vw = Math.max(1, Math.min(vp[2], 2 * t.width));
     const vh = Math.max(1, Math.min(vp[3], 2 * t.height));
-    const vkey = `${vx},${vy},${vw},${vh},${this.depthRangeNear},${this.depthRangeFar}`;
-    if (vkey !== this.cur.viewport) {
+    const c = this.cur;
+    if (vx !== c.vx || vy !== c.vy || vw !== c.vw || vh !== c.vh || this.depthRangeNear !== c.vn || this.depthRangeFar !== c.vf) {
       renderPassSetViewport(this.pass, vx, vy, vw, vh, this.depthRangeNear, this.depthRangeFar);
-      this.cur.viewport = vkey;
+      c.vx = vx; c.vy = vy; c.vw = vw; c.vh = vh; c.vn = this.depthRangeNear; c.vf = this.depthRangeFar;
     }
     let sx = 0;
     let sy = 0;
@@ -1129,10 +1261,9 @@ export class WebGL2RenderingContext {
       sw = Math.max(0, Math.min(this.scRect[0] + this.scRect[2], t.width) - sx);
       sh = Math.max(0, Math.min(this.scRect[1] + this.scRect[3], t.height) - sy);
     }
-    const skey = `${sx},${sy},${sw},${sh}`;
-    if (skey !== this.cur.scissor) {
+    if (sx !== c.sx || sy !== c.sy || sw !== c.sw || sh !== c.sh) {
       renderPassSetScissorRect(this.pass, sx, sy, sw, sh);
-      this.cur.scissor = skey;
+      c.sx = sx; c.sy = sy; c.sw = sw; c.sh = sh;
     }
   }
 
@@ -1148,6 +1279,7 @@ export class WebGL2RenderingContext {
       if (b.batch === this.batch) this.flush();
       bufferDestroy(b.gpu);
       b.gpu = null;
+      this.bufEpoch++;
     }
   }
   isBuffer(b: any): boolean {
@@ -1155,7 +1287,10 @@ export class WebGL2RenderingContext {
   }
   bindBuffer(target: number, b: WebGLBuffer | null): void {
     if (target === GL.ARRAY_BUFFER) this.arrayBuffer = b;
-    else if (target === GL.ELEMENT_ARRAY_BUFFER) this.vao.elements = b;
+    else if (target === GL.ELEMENT_ARRAY_BUFFER) {
+      this.vao.elements = b;
+      this.vao.version++;
+    }
     else this.bufferBindings.set(target, b);
   }
   bound(target: number): WebGLBuffer | null {
@@ -1174,6 +1309,7 @@ export class WebGL2RenderingContext {
     const size = Math.max(4, Math.ceil(bytes.length / 4) * 4);
     if (!b.gpu || b.size !== size) {
       if (b.gpu) bufferDestroy(b.gpu);
+      this.bufEpoch++;
       b.gpu = deviceCreateBuffer(this.device, {
         size,
         usage: GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE,
@@ -1241,9 +1377,11 @@ export class WebGL2RenderingContext {
   }
   enableVertexAttribArray(i: number): void {
     this.vao.attribs[i].enabled = true;
+    this.vao.version++;
   }
   disableVertexAttribArray(i: number): void {
     this.vao.attribs[i].enabled = false;
+    this.vao.version++;
   }
   vertexAttribPointer(i: number, size: number, type: number, normalized: boolean, stride: number, offset: number): void {
     const a = this.vao.attribs[i];
@@ -1254,36 +1392,47 @@ export class WebGL2RenderingContext {
     a.integer = false;
     a.stride = stride;
     a.offset = offset;
+    this.vao.version++;
   }
   vertexAttribIPointer(i: number, size: number, type: number, stride: number, offset: number): void {
     this.vertexAttribPointer(i, size, type, false, stride, offset);
     this.vao.attribs[i].integer = true;
+    this.vao.version++;
   }
   vertexAttribDivisor(i: number, d: number): void {
     this.vao.attribs[i].divisor = d;
+    this.vao.version++;
   }
   vertexAttrib1f(i: number, x: number): void {
+    this.bufEpoch++;
     this.constants[i] = [x, 0, 0, 1];
   }
   vertexAttrib2f(i: number, x: number, y: number): void {
+    this.bufEpoch++;
     this.constants[i] = [x, y, 0, 1];
   }
   vertexAttrib3f(i: number, x: number, y: number, z: number): void {
+    this.bufEpoch++;
     this.constants[i] = [x, y, z, 1];
   }
   vertexAttrib4f(i: number, x: number, y: number, z: number, w: number): void {
+    this.bufEpoch++;
     this.constants[i] = [x, y, z, w];
   }
   vertexAttrib1fv(i: number, v: any): void {
+    this.bufEpoch++;
     this.constants[i] = [v[0], 0, 0, 1];
   }
   vertexAttrib2fv(i: number, v: any): void {
+    this.bufEpoch++;
     this.constants[i] = [v[0], v[1], 0, 1];
   }
   vertexAttrib3fv(i: number, v: any): void {
+    this.bufEpoch++;
     this.constants[i] = [v[0], v[1], v[2], 1];
   }
   vertexAttrib4fv(i: number, v: any): void {
+    this.bufEpoch++;
     this.constants[i] = [v[0], v[1], v[2], v[3]];
   }
   getVertexAttrib(i: number, p: number): any {
@@ -1377,7 +1526,15 @@ export class WebGL2RenderingContext {
     p.data = new ArrayBuffer(p.uniformSize);
     p.f32 = new Float32Array(p.data);
     p.i32 = new Int32Array(p.data);
+    p.u8 = new Uint8Array(p.data);
     p.uniforms = t.uniforms;
+    for (const u of p.uniforms) {
+      const s = shapeOf(u.type);
+      u.kind = u.type === "bool" || u.type.startsWith("bvec") ? 2 : u.type === "int" || u.type === "uint" || u.type.startsWith("ivec") || u.type.startsWith("uvec") ? 1 : 0;
+      u.comps = s.comps;
+      u.cols = s.cols;
+      u.rows = s.rows;
+    }
     p.attributes = t.attributes;
     p.textures = t.textures;
     p.units = new Map();
@@ -1399,14 +1556,51 @@ export class WebGL2RenderingContext {
       p.units.set(x.name, 0);
     }
     for (const x of p.textures) p.units.set(x.name, 0);
-    p.variants[0] = this.makeVariant(t);
+    p.variants[0] = this.makeVariant(t, false);
   }
-  makeVariant(t: any): Variant {
+  makeVariant(t: any, points: boolean): Variant {
+    const attrs: VAttr[] = [];
+    for (const a of t.attributes) {
+      const ty: string = a.type;
+      const mat = ty.startsWith("mat");
+      const last = Number(ty.charAt(ty.length - 1));
+      attrs.push({
+        location: a.location,
+        cols: mat ? Number(ty.charAt(3)) : 1,
+        comps: Number.isNaN(last) ? 1 : last,
+        intShader: ty === "int" || ty === "uint" || ty.startsWith("ivec") || ty.startsWith("uvec"),
+      });
+    }
+    const texs: VTex[] = [];
+    for (const x of t.textures) {
+      const ty: string = x.type;
+      texs.push({
+        name: x.name,
+        type: ty,
+        textureBinding: x.textureBinding,
+        samplerBinding: x.samplerBinding,
+        target: ty.includes("Cube") ? GL.TEXTURE_CUBE_MAP : ty.includes("Array") ? GL.TEXTURE_2D_ARRAY : ty.includes("3D") ? GL.TEXTURE_3D : GL.TEXTURE_2D,
+        shadow: ty.includes("Shadow"),
+      });
+    }
+    const size = Math.max(16, t.uniformSize, points && t.pointViewportOffset !== undefined ? t.pointViewportOffset + 8 : 0);
     return {
+      id: nextId++,
+      points,
       t,
       vs: deviceCreateShaderModule(this.device, t.vertex),
       fs: deviceCreateShaderModule(this.device, t.fragment),
       layouts: new Map(),
+      attrs,
+      texs,
+      ringSize: Math.ceil(size / 16) * 16,
+      ringAlloc: Math.ceil(size / UNIFORM_ALIGN) * UNIFORM_ALIGN,
+      pc: null,
+      group: null,
+      groupTarget: "",
+      layoutKey: "",
+      pl: null,
+      sig: [],
     };
   }
   variant(p: WebGLProgram, points: boolean): Variant | null {
@@ -1414,7 +1608,7 @@ export class WebGL2RenderingContext {
     if (!p.variants[i]) {
       const t = JSON.parse(glslToWgsl(p.vsSource, p.fsSource, i));
       if (t.error !== undefined) return null;
-      p.variants[i] = this.makeVariant(t);
+      p.variants[i] = this.makeVariant(t, points);
     }
     return p.variants[i];
   }
@@ -1499,26 +1693,56 @@ export class WebGL2RenderingContext {
       return;
     }
     const u = loc.info;
-    const s = shapeOf(u.type);
-    const ints = u.type.startsWith("i") || u.type.startsWith("u") || u.type.startsWith("b") || u.type === "int" || u.type === "uint" || u.type === "bool";
-    const elems = Math.max(1, Math.floor(v.length / s.comps));
-    for (let e = 0; e < elems && loc.index + e < u.count; e++) {
-      const base = (u.offset + (loc.index + e) * u.stride) / 4;
-      if (s.cols > 1) {
-        const cs = u.columnStride / 4;
-        for (let c = 0; c < s.cols; c++) {
-          for (let r = 0; r < s.rows; r++) {
-            const src = transpose ? r * s.cols + c : c * s.rows + r;
-            p.f32[base + c * cs + r] = v[e * s.comps + src];
+    const comps = u.comps;
+    let elems = Math.floor(v.length / comps);
+    if (elems < 1) elems = 1;
+    if (elems > u.count - loc.index) elems = u.count - loc.index;
+    const f32 = p.f32;
+    if (u.cols > 1) {
+      const cs = u.columnStride >> 2;
+      const rows = u.rows;
+      const cols = u.cols;
+      const src: Float32Array = v instanceof Float32Array ? v : new Float32Array(v as any);
+      // Columns packed as given: copied in one go.
+      if (!transpose && cs === rows && u.stride === comps * 4) {
+        const base = (u.offset + loc.index * u.stride) >> 2;
+        f32.set(elems * comps === src.length ? src : src.subarray(0, elems * comps), base);
+        return;
+      }
+      for (let e = 0; e < elems; e++) {
+        const base = (u.offset + (loc.index + e) * u.stride) >> 2;
+        const so = e * comps;
+        for (let c = 0; c < cols; c++) {
+          for (let r = 0; r < rows; r++) {
+            f32[base + c * cs + r] = src[so + (transpose ? r * cols + c : c * rows + r)];
           }
         }
-      } else if (ints) {
-        for (let c = 0; c < s.comps; c++) {
-          const x = v[e * s.comps + c];
-          p.i32[base + c] = u.type.startsWith("b") || u.type === "bool" ? (x ? 1 : 0) : isInt ? x : Math.trunc(x);
+      }
+      return;
+    }
+    if (u.kind === 0) {
+      const src: Float32Array = v instanceof Float32Array ? v : new Float32Array(v as any);
+      if (u.stride === comps * 4 || elems === 1) {
+        const base = (u.offset + loc.index * u.stride) >> 2;
+        if (elems === 1) {
+          for (let c = 0; c < comps; c++) f32[base + c] = src[c];
+        } else {
+          f32.set(src.subarray(0, elems * comps), base);
         }
-      } else {
-        for (let c = 0; c < s.comps; c++) p.f32[base + c] = v[e * s.comps + c];
+        return;
+      }
+      for (let e = 0; e < elems; e++) {
+        const base = (u.offset + (loc.index + e) * u.stride) >> 2;
+        for (let c = 0; c < comps; c++) f32[base + c] = src[e * comps + c];
+      }
+      return;
+    }
+    const i32 = p.i32;
+    for (let e = 0; e < elems; e++) {
+      const base = (u.offset + (loc.index + e) * u.stride) >> 2;
+      for (let c = 0; c < comps; c++) {
+        const x = v[e * comps + c];
+        i32[base + c] = u.kind === 2 ? (x ? 1 : 0) : isInt ? x : Math.trunc(x);
       }
     }
   }
@@ -1574,6 +1798,7 @@ export class WebGL2RenderingContext {
       textureDestroy(t.gpu);
       t.gpu = null;
     }
+    this.dropGroups(t);
     for (const u of this.units) for (const [k, v] of u) if (v === t) u.set(k, null);
   }
   isTexture(t: any): boolean {
@@ -1607,6 +1832,7 @@ export class WebGL2RenderingContext {
       case GL.TEXTURE_MAX_LOD: t.maxLod = v; break;
       case 0x84fe: t.anisotropy = v; break;
     }
+    t.pgen++;
   }
   texParameterf(target: number, p: number, v: number): void {
     this.texParameteri(target, p, v);
@@ -1651,6 +1877,12 @@ export class WebGL2RenderingContext {
     } as any);
     t.views = new Map();
     t.gen++;
+    this.dropGroups(t);
+  }
+
+  dropGroups(t: WebGLTexture): void {
+    for (const k of t.groupKeys) this.groups.delete(k);
+    t.groupKeys = [];
   }
 
   /** Mip levels a texture of this size can have. */
@@ -1803,7 +2035,6 @@ export class WebGL2RenderingContext {
       } as any,
       out,
     );
-    t.gen++;
   }
 
   generateMipmap(target: number): void {
@@ -1829,7 +2060,6 @@ export class WebGL2RenderingContext {
       }
     }
     t.batch = this.batch;
-    t.gen++;
   }
 
   // ─── Samplers ─────────────────────────────────────────────────────
@@ -1848,9 +2078,11 @@ export class WebGL2RenderingContext {
   }
   samplerParameteri(s: WebGLSampler, p: number, v: number): void {
     s.params.set(p, v);
+    s.gen++;
   }
   samplerParameterf(s: WebGLSampler, p: number, v: number): void {
     s.params.set(p, v);
+    s.gen++;
   }
   getSamplerParameter(s: WebGLSampler, p: number): any {
     return s.params.get(p) ?? null;
@@ -1911,30 +2143,36 @@ export class WebGL2RenderingContext {
   framebufferTexture2D(target: number, attachment: number, texTarget: number, t: WebGLTexture | null, level: number): void {
     const f = this.boundFramebuffer(target);
     if (!f) return this.setError(GL.INVALID_OPERATION);
+    f.version++;
     if (!t) {
       f.attachments.delete(attachment);
       return;
     }
     const layer = texTarget >= GL.TEXTURE_CUBE_MAP_POSITIVE_X && texTarget <= GL.TEXTURE_CUBE_MAP_NEGATIVE_Z ? texTarget - GL.TEXTURE_CUBE_MAP_POSITIVE_X : 0;
     f.attachments.set(attachment, { texture: t, renderbuffer: null, level, layer });
+    f.version++;
   }
   framebufferTextureLayer(target: number, attachment: number, t: WebGLTexture | null, level: number, layer: number): void {
     const f = this.boundFramebuffer(target);
     if (!f) return this.setError(GL.INVALID_OPERATION);
+    f.version++;
     if (!t) {
       f.attachments.delete(attachment);
       return;
     }
     f.attachments.set(attachment, { texture: t, renderbuffer: null, level, layer });
+    f.version++;
   }
   framebufferRenderbuffer(target: number, attachment: number, _rbTarget: number, r: WebGLRenderbuffer | null): void {
     const f = this.boundFramebuffer(target);
     if (!f) return this.setError(GL.INVALID_OPERATION);
+    f.version++;
     if (!r) {
       f.attachments.delete(attachment);
       return;
     }
     f.attachments.set(attachment, { texture: null, renderbuffer: r, level: 0, layer: 0 });
+    f.version++;
   }
   checkFramebufferStatus(target: number): number {
     const f = this.boundFramebuffer(target);
@@ -1945,9 +2183,13 @@ export class WebGL2RenderingContext {
     const f = this.drawFramebuffer;
     if (!f) return;
     f.drawBuffers = Array.from(list);
+    f.version++;
   }
   readBuffer(src: number): void {
-    if (this.readFramebuffer) this.readFramebuffer.readBuffer = src;
+    if (this.readFramebuffer) {
+      this.readFramebuffer.readBuffer = src;
+      this.readFramebuffer.version++;
+    }
   }
   invalidateFramebuffer(): void {}
   invalidateSubFramebuffer(): void {}
@@ -2051,7 +2293,7 @@ export class WebGL2RenderingContext {
         renderPassSetViewport(this.pass, Math.min(dx0, dx1), Math.min(dy0, dy1), Math.abs(dx1 - dx0), Math.abs(dy1 - dy0), 0, 1);
         renderPassSetScissorRect(this.pass, 0, 0, dst.width, dst.height);
         renderPassDraw(this.pass, 3);
-        this.cur = { pipeline: null, group: null, groupOffset: -1, viewport: "", scissor: "", blend: "", stencilRef: -1, vb: [], ib: null };
+        this.cur = freshCur();
         tex.batch = this.batch;
       }
     }
@@ -2178,8 +2420,8 @@ export class WebGL2RenderingContext {
     const p = this.program;
     if (!p || !p.linked) return this.setError(GL.INVALID_OPERATION);
     if (count <= 0 || instances <= 0) return;
-    if (this.isEnabled(GL.RASTERIZER_DISCARD)) return;
-    if (this.isEnabled(GL.CULL_FACE) && this.cullFaceValue === GL.FRONT_AND_BACK && mode >= GL.TRIANGLES) return;
+    if (this.caps.get(GL.RASTERIZER_DISCARD) === true) return;
+    if (mode >= GL.TRIANGLES && this.cullFaceValue === GL.FRONT_AND_BACK && this.caps.get(GL.CULL_FACE) === true) return;
     const points = mode === GL.POINTS;
     if (points && (indexed || instances > 1)) return unsupported("indexed or instanced points");
     const v = this.variant(p, points);
@@ -2189,7 +2431,10 @@ export class WebGL2RenderingContext {
 
     // Primitive: fans and loops as lists.
     let topology = "triangle-list";
-    let indices: { gpu: any; format: string; first: number; count: number } | null = null;
+    let ibuf: any = null;
+    let iformat = "";
+    let ifirst = 0;
+    let icount = count;
     switch (mode) {
       case GL.POINTS: topology = "triangle-list"; break;
       case GL.LINES: topology = "line-list"; break;
@@ -2206,15 +2451,17 @@ export class WebGL2RenderingContext {
         } else {
           for (let k = 1; k + 1 < count; k++) list.push(at(0), at(k), at(k + 1));
         }
-        const buf = deviceCreateBuffer(this.device, { size: Math.max(4, list.length * 4), usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
-        queueWriteBuffer(this.queue, buf, 0, new Uint8Array(new Uint32Array(list).buffer));
-        indices = { gpu: buf, format: "uint32", first: 0, count: list.length };
+        ibuf = deviceCreateBuffer(this.device, { size: Math.max(4, list.length * 4), usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+        queueWriteBuffer(this.queue, ibuf, 0, new Uint8Array(new Uint32Array(list).buffer));
+        this.transient.push(ibuf);
+        iformat = "uint32";
+        icount = list.length;
         indexed = true;
         break;
       }
       default: return this.setError(GL.INVALID_ENUM);
     }
-    if (indexed && !indices) {
+    if (indexed && !ibuf) {
       const eb = this.vao.elements;
       if (!eb || !eb.gpu) return this.setError(GL.INVALID_OPERATION);
       if (indexType === GL.UNSIGNED_BYTE) {
@@ -2226,161 +2473,235 @@ export class WebGL2RenderingContext {
           out.set(src);
           const gpu = deviceCreateBuffer(this.device, { size: out.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
           queueWriteBuffer(this.queue, gpu, 0, new Uint8Array(out.buffer));
-          if (d) bufferDestroy(d.gpu);
+          if (d) this.transient.push(d.gpu);
           d = { gen: eb.gen, gpu };
           eb.derived.set(key, d);
         }
-        indices = { gpu: d.gpu, format: "uint16", first: 0, count };
+        ibuf = d.gpu;
+        iformat = "uint16";
       } else {
         const size = indexType === GL.UNSIGNED_INT ? 4 : 2;
-        indices = { gpu: eb.gpu, format: size === 4 ? "uint32" : "uint16", first: offset / size, count };
+        ibuf = eb.gpu;
+        iformat = size === 4 ? "uint32" : "uint16";
+        ifirst = offset / size;
         eb.batch = this.batch;
       }
     }
 
-    // Vertex buffers: attributes of one buffer with one stride share a slot.
-    const slots: { key: string; gpu: any; offset: number; stride: number; step: string; attributes: any[] }[] = [];
-    for (const attr of v.t.attributes) {
-      const cols = attr.type.startsWith("mat") ? Number(attr.type.charAt(3)) : 1;
-      const comps = attr.type.startsWith("mat") ? cols : attr.type === "float" || attr.type === "int" || attr.type === "uint" ? 1 : Number(attr.type.charAt(attr.type.length - 1));
-      const intShader = attr.type.startsWith("i") || attr.type.startsWith("u") || attr.type === "int" || attr.type === "uint";
-      for (let c = 0; c < cols; c++) {
-        const loc = attr.location + c;
-        const a = this.vao.attribs[loc];
+    const vs = this.vertexSlots(v);
+    const bufs = vs.buffers;
+    for (let i = 0; i < bufs.length; i++) bufs[i].batch = this.batch;
+    const tb = this.textureBindings(p, v, t);
+
+    // The pipeline: the last one this variant used, while nothing it depends on changed.
+    let pipe: any = null;
+    const pc = v.pc;
+    if (pc && pc.sv === this.sv && pc.slots === vs.key && pc.fmt === t.fmtKey && pc.layout === tb.layoutKey && pc.topology === topology && pc.iformat === iformat) {
+      pipe = pc.pipe;
+    } else {
+      const pkey = this.pipelineKey(p, points, topology, iformat, vs.key, t, tb.layoutKey);
+      pipe = this.pipelines.get(pkey);
+      if (!pipe) {
+        pipe = this.makePipeline(v, tb.pl, points, topology, iformat, vs.slots, t);
+        this.pipelines.set(pkey, pipe);
+      }
+      v.pc = { sv: this.sv, slots: vs.key, fmt: t.fmtKey, layout: tb.layoutKey, topology, iformat, pipe };
+    }
+
+    // Uniforms into the ring.
+    const alloc = v.ringAlloc;
+    if (this.ringCursor + alloc > RING_SIZE) this.flush();
+    const roff = this.ringCursor;
+    this.ringCursor += alloc;
+    this.ringData.set(p.u8, roff);
+    if (points && v.t.pointViewportOffset !== undefined) {
+      const fo = (roff + v.t.pointViewportOffset) >> 2;
+      this.ringF32[fo] = Math.max(1, this.vpRect[2]);
+      this.ringF32[fo + 1] = Math.max(1, this.vpRect[3]);
+    }
+    if (this.ringCursor > this.ringDirty) this.ringDirty = this.ringCursor;
+
+    // Record.
+    this.ensurePass(t);
+    const cur = this.cur;
+    if (cur.pipeline !== pipe) {
+      renderPassSetPipeline(this.pass, pipe);
+      cur.pipeline = pipe;
+    }
+    const oi = roff / UNIFORM_ALIGN;
+    let os = this.offsetStrings[oi];
+    if (os === undefined) {
+      os = `[${roff}]`;
+      this.offsetStrings[oi] = os;
+    }
+    renderPassSetBindGroupDyn(this.pass, 0, tb.group, os);
+    this.setViewportScissor(t, false);
+    const bc = this.blendColorValue;
+    if (bc[0] !== cur.bc[0] || bc[1] !== cur.bc[1] || bc[2] !== cur.bc[2] || bc[3] !== cur.bc[3]) {
+      const ca = this.blendSrcRGB === GL.CONSTANT_ALPHA || this.blendDstRGB === GL.CONSTANT_ALPHA || this.blendSrcRGB === GL.ONE_MINUS_CONSTANT_ALPHA || this.blendDstRGB === GL.ONE_MINUS_CONSTANT_ALPHA;
+      if (ca) renderPassSetBlendConstant(this.pass, bc[3], bc[3], bc[3], bc[3]);
+      else renderPassSetBlendConstant(this.pass, bc[0], bc[1], bc[2], bc[3]);
+      cur.bc = bc.slice();
+    }
+    if (t.depth && t.depth.stencil && cur.stencilRef !== (this.stencil[0].ref & 0xff)) {
+      renderPassSetStencilReference(this.pass, this.stencil[0].ref & 0xff);
+      cur.stencilRef = this.stencil[0].ref & 0xff;
+    }
+    const slots = vs.slots;
+    for (let i = 0; i < slots.length; i++) {
+      const s = slots[i];
+      if (cur.vb[i] !== s.gpu || cur.vbo[i] !== s.offset) {
+        renderPassSetVertexBuffer(this.pass, i, s.gpu, s.offset);
+        cur.vb[i] = s.gpu;
+        cur.vbo[i] = s.offset;
+      }
+    }
+    if (points) {
+      renderPassDraw(this.pass, 6, count, 0, first);
+    } else if (ibuf) {
+      if (cur.ib !== ibuf || cur.ibf !== iformat) {
+        renderPassSetIndexBuffer(this.pass, ibuf, iformat);
+        cur.ib = ibuf;
+        cur.ibf = iformat;
+      }
+      renderPassDrawIndexed(this.pass, icount, instances, ifirst, 0, 0);
+    } else {
+      renderPassDraw(this.pass, count, instances, first, 0);
+    }
+  }
+
+  /** The vertex buffers a variant reads from the bound vertex array: worked out again only when either changed. */
+  vertexSlots(v: Variant): VertexSlots {
+    const vao = this.vao;
+    const c = vao.cache;
+    if (c && c.variant === v && c.version === vao.version && c.epoch === this.bufEpoch) return c;
+    const points = v.points;
+    const slots: Slot[] = [];
+    const buffers: WebGLBuffer[] = [];
+    let converted = false;
+    for (const attr of v.attrs) {
+      for (let col = 0; col < attr.cols; col++) {
+        const loc = attr.location + col;
+        const a = vao.attribs[loc];
         let gpu: any;
         let stride: number;
         let off: number;
         let format: string | null;
         let step = points ? "instance" : a.divisor > 0 ? "instance" : "vertex";
         if (!a.enabled || !a.buffer || !a.buffer.gpu) {
+          if (attr.intShader) return unsupported("a disabled integer attribute");
           gpu = this.constantBuffer(loc);
           stride = 0;
           off = 0;
-          format = intShader ? null : "float32x4";
-          if (intShader) return unsupported("a disabled integer attribute");
+          format = "float32x4";
           step = "vertex";
         } else {
           const per = typeBytes(a.type);
           stride = a.stride || a.size * per;
           off = a.offset;
-          format = intShader === a.integer || a.type === GL.FLOAT || a.type === GL.HALF_FLOAT ? vertexFormat(a.size === 3 && per < 4 ? 4 : a.size, a.type, a.normalized, intShader) : null;
+          const wide = a.size === 3 && per < 4 ? 4 : a.size;
+          format = attr.intShader === a.integer || a.type === GL.FLOAT || a.type === GL.HALF_FLOAT ? vertexFormat(wide, a.type, a.normalized, attr.intShader) : null;
           // Three bytes or shorts are read as four: the fourth is ignored by a 3-component input.
           if (format && a.size === 3 && per < 4 && off + 4 * per > stride && stride !== 0) format = null;
-          if (!format || stride % 4 !== 0 || off % Math.min(4, per * (a.size === 3 && per < 4 ? 4 : a.size)) !== 0) {
-            if (intShader) return unsupported(`integer attribute data of type 0x${a.type.toString(16)}`);
-            const conv = this.convertedAttrib(a, comps);
+          if (!format || stride % 4 !== 0 || off % Math.min(4, per * wide) !== 0) {
+            if (attr.intShader) return unsupported(`integer attribute data of type 0x${a.type.toString(16)}`);
+            const conv = this.convertedAttrib(a, attr.comps);
             gpu = conv.gpu;
             stride = conv.stride;
             off = 0;
             format = "float32x4";
+            converted = true;
           } else {
             gpu = a.buffer.gpu;
           }
-          a.buffer.batch = this.batch;
+          if (!buffers.includes(a.buffer)) buffers.push(a.buffer);
         }
         // Group with a slot of the same buffer, stride and step whose span holds this attribute.
-        let slot = slots.find((s) => s.gpu === gpu && s.stride === stride && s.step === step && stride > 0 && off >= s.offset && off - s.offset < stride);
+        let slot: Slot | null = null;
+        for (const s of slots) {
+          if (s.gpu === gpu && s.stride === stride && s.step === step && stride > 0 && off >= s.offset && off - s.offset < stride) {
+            slot = s;
+            break;
+          }
+        }
         if (!slot) {
-          slot = { key: "", gpu, offset: off, stride, step, attributes: [] };
+          slot = { gpu, offset: off, stride, step, attributes: [] };
           slots.push(slot);
         }
         slot.attributes.push({ shaderLocation: loc, format, offset: off - slot.offset });
       }
     }
     // WebGPU wants each attribute inside the stride.
+    let key = "";
     for (const s of slots) {
+      key += `${s.stride}/${s.step}/`;
       for (const at of s.attributes) {
         if (s.stride > 0 && at.offset >= s.stride) at.offset = at.offset % s.stride;
+        key += `${at.shaderLocation}:${at.format}:${at.offset},`;
       }
-      s.key = `${s.stride}/${s.step}/` + s.attributes.map((x) => `${x.shaderLocation}:${x.format}:${x.offset}`).join(",");
+      key += "|";
     }
+    // A converted attribute follows its buffer's contents: worked out on every draw.
+    const r: VertexSlots = { variant: v, version: vao.version, epoch: converted ? -1 : this.bufEpoch, slots, key, buffers };
+    vao.cache = r;
+    return r;
+  }
 
-    // Textures: unit → texture → (view, sampler), and the layout they need.
-    const entries: any[] = [];
-    let layoutKey = "";
-    let groupKey = `${p.id}:${points}:`;
-    for (const tx of v.t.textures) {
+  /** The bind group for a draw: the last one this variant used, while the same textures and samplers are bound. */
+  textureBindings(p: WebGLProgram, v: Variant, t: Target): { group: any; layoutKey: string; pl: any } {
+    const texs = v.texs;
+    const n = texs.length;
+    const sig = this.sigScratch;
+    let same = v.group !== null && v.groupTarget === t.key;
+    for (let i = 0; i < n; i++) {
+      const tx = texs[i];
       const unit = p.units.get(tx.name) ?? 0;
-      const target = tx.type.includes("Cube") ? GL.TEXTURE_CUBE_MAP : tx.type.includes("Array") ? GL.TEXTURE_2D_ARRAY : tx.type.includes("3D") ? GL.TEXTURE_3D : GL.TEXTURE_2D;
-      let tex = this.units[unit] ? this.units[unit].get(target) ?? null : null;
-      if (!tex || !tex.gpu || !tex.fmt || tex.deleted) tex = this.dummy(tx.type);
-      if (tex.target === GL.TEXTURE_2D && tex.layers !== 1) tex = this.dummy(tx.type);
-      const shadow = tx.type.includes("Shadow");
+      let tex = this.units[unit] ? this.units[unit].get(tx.target) ?? null : null;
+      if (!tex || !tex.gpu || !tex.fmt || tex.deleted || (tex.target === GL.TEXTURE_2D && tex.layers !== 1)) tex = this.dummy(tx.type);
+      tex.batch = this.batch;
+      const smp = this.samplers[unit];
+      const k = i * 4;
+      sig[k] = tex.id;
+      sig[k + 1] = tex.gen;
+      sig[k + 2] = tex.pgen;
+      sig[k + 3] = smp ? smp.id * 65536 + smp.gen : 0;
+      this.texScratch[i] = tex;
+      this.unitScratch[i] = unit;
+      if (same && (v.sig[k] !== sig[k] || v.sig[k + 1] !== sig[k + 1] || v.sig[k + 2] !== sig[k + 2] || v.sig[k + 3] !== sig[k + 3])) same = false;
+    }
+    if (same) return { group: v.group, layoutKey: v.layoutKey, pl: v.pl };
+
+    const entries: any[] = [{ binding: 0, resource: { buffer: this.ring, offset: 0, size: v.ringSize } }];
+    let layoutKey = "";
+    let groupKey = `${v.id}:`;
+    for (let i = 0; i < n; i++) {
+      const tx = texs[i];
+      const tex = this.texScratch[i];
+      const unit = this.unitScratch[i];
+      if (this.feedback(tex, t)) return unsupported("sampling a texture that is being drawn into");
       const fmt = tex.fmt!;
       const filterable = fmt.filterable && !fmt.depth;
-      const sampleType = shadow ? "depth" : fmt.sample === "depth" ? "unfilterable-float" : fmt.sample === "float" ? (filterable ? "float" : "unfilterable-float") : fmt.sample;
-      const samplerType = shadow ? "comparison" : filterable ? "filtering" : "non-filtering";
+      const sampleType = tx.shadow ? "depth" : fmt.sample === "depth" ? "unfilterable-float" : fmt.sample === "float" ? (filterable ? "float" : "unfilterable-float") : fmt.sample;
+      const samplerType = tx.shadow ? "comparison" : filterable ? "filtering" : "non-filtering";
       layoutKey += `${tx.textureBinding}:${sampleType}:${samplerType};`;
       entries.push({ binding: tx.textureBinding, resource: this.sampleView(tex, tx.type) });
-      entries.push({ binding: tx.samplerBinding, resource: this.gpuSampler(tex, unit, shadow, filterable) });
-      groupKey += `${tex.id}.${tex.gen}.${tex.baseLevel}.${tex.maxLevel}:${unit}:${this.samplers[unit] ? this.samplers[unit]!.id : 0}:${shadow};`;
-      tex.batch = this.batch;
-      if (this.feedback(tex, t)) return unsupported("sampling a texture that is being drawn into");
+      entries.push({ binding: tx.samplerBinding, resource: this.gpuSampler(tex, unit, tx.shadow, filterable) });
+      groupKey += `${tex.id}.${tex.gen}.${tex.pgen}.${sig[i * 4 + 3]};`;
     }
     const layout = this.layoutFor(v, layoutKey);
-
-    // The pipeline.
-    const pkey = this.pipelineKey(p, points, topology, indices ? indices.format : "", slots, t, layoutKey);
-    let pipe = this.pipelines.get(pkey);
-    if (!pipe) {
-      pipe = this.makePipeline(v, layout.pl, points, topology, indices ? indices.format : "", slots, t);
-      this.pipelines.set(pkey, pipe);
-    }
-
-    // Uniforms into the ring.
-    const size = points && v.t.pointViewportOffset !== undefined ? Math.max(p.uniformSize, v.t.uniformSize) : p.uniformSize;
-    const alloc = Math.ceil(size / UNIFORM_ALIGN) * UNIFORM_ALIGN;
-    if (this.ringCursor + alloc > RING_SIZE) this.flush();
-    const roff = this.ringCursor;
-    this.ringCursor += alloc;
-    this.ringData.set(new Uint8Array(p.data), roff);
-    if (points && v.t.pointViewportOffset !== undefined) {
-      const fv = new Float32Array(this.ringData.buffer, roff + v.t.pointViewportOffset, 2);
-      fv[0] = Math.max(1, this.vpRect[2]);
-      fv[1] = Math.max(1, this.vpRect[3]);
-    }
-    this.ringDirty = Math.max(this.ringDirty, this.ringCursor);
-
-    let group = this.groups.get(groupKey + layoutKey);
+    groupKey += layoutKey;
+    let group = this.groups.get(groupKey);
     if (!group) {
-      group = deviceCreateBindGroup(this.device, {
-        layout: layout.bgl,
-        entries: [{ binding: 0, resource: { buffer: this.ring, offset: 0, size: Math.max(16, Math.ceil(size / 16) * 16) } }].concat(entries),
-      });
-      this.groups.set(groupKey + layoutKey, group);
+      group = deviceCreateBindGroup(this.device, { layout: layout.bgl, entries });
+      this.groups.set(groupKey, group);
+      for (let i = 0; i < n; i++) this.texScratch[i].groupKeys.push(groupKey);
     }
-
-    // Record.
-    this.ensurePass(t);
-    if (this.cur.pipeline !== pipe) {
-      renderPassSetPipeline(this.pass, pipe);
-      this.cur.pipeline = pipe;
-    }
-    renderPassSetBindGroupDyn(this.pass, 0, group, JSON.stringify([roff]));
-    this.setViewportScissor(t, false);
-    const bkey = this.blendColorValue.join(",");
-    if (bkey !== this.cur.blend) {
-      const bc = this.blendColorValue;
-      const ca = this.blendSrcRGB === GL.CONSTANT_ALPHA || this.blendDstRGB === GL.CONSTANT_ALPHA || this.blendSrcRGB === GL.ONE_MINUS_CONSTANT_ALPHA || this.blendDstRGB === GL.ONE_MINUS_CONSTANT_ALPHA;
-      if (ca) renderPassSetBlendConstant(this.pass, bc[3], bc[3], bc[3], bc[3]);
-      else renderPassSetBlendConstant(this.pass, bc[0], bc[1], bc[2], bc[3]);
-      this.cur.blend = bkey;
-    }
-    if (t.depth && t.depth.stencil && this.cur.stencilRef !== (this.stencil[0].ref & 0xff)) {
-      renderPassSetStencilReference(this.pass, this.stencil[0].ref & 0xff);
-      this.cur.stencilRef = this.stencil[0].ref & 0xff;
-    }
-    for (let i = 0; i < slots.length; i++) {
-      renderPassSetVertexBuffer(this.pass, i, slots[i].gpu, slots[i].offset);
-    }
-    if (points) {
-      renderPassDraw(this.pass, 6, count, 0, first);
-    } else if (indices) {
-      renderPassSetIndexBuffer(this.pass, indices.gpu, indices.format);
-      renderPassDrawIndexed(this.pass, indices.count, instances, indices.first, 0, 0);
-    } else {
-      renderPassDraw(this.pass, count, instances, first, 0);
-    }
+    v.group = group;
+    v.groupTarget = t.key;
+    v.layoutKey = layoutKey;
+    v.pl = layout.pl;
+    for (let i = 0; i < n * 4; i++) v.sig[i] = sig[i];
+    return { group, layoutKey, pl: layout.pl };
   }
 
   /** Does the draw sample a texture it renders into? */
@@ -2420,12 +2741,12 @@ export class WebGL2RenderingContext {
     return l;
   }
 
-  pipelineKey(p: WebGLProgram, points: boolean, topology: string, indexFormat: string, slots: any[], t: Target, layoutKey: string): string {
+  pipelineKey(p: WebGLProgram, points: boolean, topology: string, indexFormat: string, slotKey: string, t: Target, layoutKey: string): string {
     const blend = this.isEnabled(GL.BLEND) ? `${this.blendSrcRGB},${this.blendDstRGB},${this.blendSrcA},${this.blendDstA},${this.blendEqRGB},${this.blendEqA}` : "-";
     const depth = t.depth ? `${this.isEnabled(GL.DEPTH_TEST)},${this.depthFuncValue},${this.depthMaskValue},${this.isEnabled(GL.POLYGON_OFFSET_FILL) ? this.polygonOffsetFactor + "," + this.polygonOffsetUnits : "-"}` : "-";
     const st = t.depth && t.depth.stencil && this.isEnabled(GL.STENCIL_TEST) ? JSON.stringify(this.stencil.map((s) => [s.func, s.mask & 0xff, s.fail, s.zfail, s.zpass, s.writeMask & 0xff])) : "-";
     const cull = this.isEnabled(GL.CULL_FACE) ? `${this.cullFaceValue}` : "-";
-    return [p.id, points, topology, indexFormat, slots.map((s) => s.key).join("|"), t.colors.map((c) => c.format).join(","), t.depth ? t.depth.format : "", t.samples, blend, this.colorMaskValue.join(","), depth, st, cull, this.frontFaceValue, this.isEnabled(GL.SAMPLE_ALPHA_TO_COVERAGE), layoutKey].join("#");
+    return [p.id, points, topology, indexFormat, slotKey, t.fmtKey, blend, this.colorMaskValue.join(","), depth, st, cull, this.frontFaceValue, this.isEnabled(GL.SAMPLE_ALPHA_TO_COVERAGE), layoutKey].join("#");
   }
 
   makePipeline(v: Variant, layout: any, points: boolean, topology: string, indexFormat: string, slots: any[], t: Target): any {
@@ -2488,6 +2809,10 @@ export class WebGL2RenderingContext {
     return deviceCreateRenderPipeline(this.device, d);
   }
 }
+
+// The constants are the prototype's, as in a browser: an index signature or 553 fields of
+// each instance would put every method call on perry's slow, by-name path.
+for (const k in GL) (WebGL2RenderingContext.prototype as any)[k] = (GL as any)[k];
 
 /** A device for WebGL 2: the features that widen what it can do, where the adapter has them. */
 export async function requestWebGL2Device(surface?: any): Promise<{ adapter: any; device: any; queue: any; features: string[] }> {
