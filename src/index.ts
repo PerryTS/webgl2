@@ -12,6 +12,8 @@ import {
   GPUShaderStage,
   GPUTextureUsage,
   adapterGetFeatures,
+  adapterRequestDeviceJson,
+  requestAdapterJson,
   adapterRequestDevice,
   bufferDestroy,
   bufferGetMappedRange,
@@ -497,6 +499,10 @@ export class WebGL2RenderingContext {
 
   // Default framebuffer.
   fbColor: any = null;
+  /** Drawn to the default framebuffer since the page last showed it (compositeTexture). */
+  drawn = false;
+  fbView: any = null;
+  fbViewGen = -1;
   fbDepth: any = null;
   fbWidth = 0;
   fbHeight = 0;
@@ -597,12 +603,6 @@ export class WebGL2RenderingContext {
   }
 
   // ─── Errors, context ──────────────────────────────────────────────
-
-  benchTmp(n: number): number {
-    let s = 0;
-    for (let i = 0; i < n; i++) if (this.isEnabled(i & 7)) s++;
-    return s;
-  }
 
   getError(): number {
     const e = this.err;
@@ -802,6 +802,7 @@ export class WebGL2RenderingContext {
       }
       desc.depthStencilAttachment = d;
     }
+    if (t.key.startsWith("default")) this.drawn = true;
     this.pass = commandEncoderBeginRenderPass(this.enc(), desc);
     this.passKey = t.key;
     this.passTarget = t;
@@ -814,7 +815,10 @@ export class WebGL2RenderingContext {
     const w = Math.max(1, Math.floor(this.canvas.width || this.drawingBufferWidth));
     const h = Math.max(1, Math.floor(this.canvas.height || this.drawingBufferHeight));
     if (w === this.fbWidth && h === this.fbHeight && this.fbColor) return;
-    if (this.pass && this.passKey.startsWith("default")) this.flush();
+    // what was recorded may draw to the old buffers: submit it before they go
+    if (this.encoder) this.flush();
+    // a clear still waiting for the old buffers is moot: the new ones start cleared
+    for (const k of Array.from(this.pendingClears.keys())) if (k.startsWith("default:")) this.pendingClears.delete(k);
     if (this.fbColor) textureDestroy(this.fbColor);
     if (this.fbDepth) textureDestroy(this.fbDepth);
     this.fbWidth = w;
@@ -983,6 +987,33 @@ export class WebGL2RenderingContext {
     if (!this.attrs.preserveDrawingBuffer) {
       this.pendingClears.set(this.defaultKey(), { color: [0, 0, 0, 0], depth: 1, stencil: this.attrs.stencil ? 0 : null, target: this.defaultTarget() });
     }
+  }
+
+  /**
+   * For a page that shows this canvas itself (with its other content): submits what was drawn
+   * and returns the drawing buffer to show, rows from the bottom. A canvas that drew nothing since
+   * it was last shown keeps its picture, as in a browser. Call frameShown() once it is on screen.
+   */
+  compositeTexture(): { texture: any; view: any; width: number; height: number; generation: number } {
+    this.resizeDefault();
+    const key = this.defaultKey();
+    const kept = this.drawn ? null : this.pendingClears.get(key) ?? null;
+    if (kept) this.pendingClears.delete(key);
+    this.flush();
+    if (kept) this.pendingClears.set(key, kept);
+    if (this.fbView === null || this.fbViewGen !== this.fbGen) {
+      this.fbView = textureCreateView(this.fbColor);
+      this.fbViewGen = this.fbGen;
+    }
+    return { texture: this.fbColor, view: this.fbView, width: this.fbWidth, height: this.fbHeight, generation: this.fbGen };
+  }
+
+  /** The composited frame is on screen: the drawing buffer is cleared before the next drawing (unless preserveDrawingBuffer). */
+  frameShown(): void {
+    if (this.drawn && !this.attrs.preserveDrawingBuffer) {
+      this.pendingClears.set(this.defaultKey(), { color: [0, 0, 0, 0], depth: 1, stencil: this.attrs.stencil ? 0 : null, target: this.defaultTarget() });
+    }
+    this.drawn = false;
   }
 
   /** readPixels without blocking: the default framebuffer, or the bound read framebuffer. Rows from the bottom, as in WebGL. */
@@ -2822,6 +2853,19 @@ export async function requestWebGL2Device(surface?: any): Promise<{ adapter: any
   const features = wanted.filter((f) => offered.includes(f));
   const { device, queue } = await adapterRequestDevice(adapter, { requiredFeatures: features } as any);
   return { adapter, device, queue, features };
+}
+
+/** requestWebGL2Device, returning at once (requestAdapterSync): for a program that needs the device while its modules load. */
+export function requestWebGL2DeviceSync(surface?: any): { adapter: any; device: any; queue: any; features: string[] } {
+  const a = JSON.parse(requestAdapterJson(surface));
+  if (a.error !== undefined) throw new Error(a.error);
+  const adapter = a.adapter;
+  const offered: string[] = JSON.parse(adapterGetFeatures(adapter));
+  const wanted = ["float32-filterable", "texture-compression-bc", "texture-compression-etc2", "texture-compression-astc", "depth32float-stencil8", "rg11b10ufloat-renderable"];
+  const features = wanted.filter((f) => offered.includes(f));
+  const d = JSON.parse(adapterRequestDeviceJson(adapter, { requiredFeatures: features } as any));
+  if (d.error !== undefined) throw new Error(d.error);
+  return { adapter, device: d.device, queue: d.queue, features };
 }
 
 export function createWebGL2Context(o: WebGL2Options): WebGL2RenderingContext {
