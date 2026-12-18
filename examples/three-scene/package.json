@@ -1,0 +1,7 @@
+{
+  "name": "webgl2-three-scene",
+  "private": true,
+  "type": "module",
+  "dependencies": { "@perryts/webgl2": "*", "@perryts/webgpu": "*", "three": "0.160.0" },
+  "perry": { "allow": { "nativeLibrary": ["@perryts/webgpu"] } }
+}

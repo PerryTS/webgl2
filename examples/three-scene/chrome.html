@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html><body style="margin:0">
+<canvas id="c" width="320" height="240"></canvas>
+<script type="importmap">{ "imports": { "three": "./node_modules/three/build/three.module.js" } }</script>
+<script type="module">
+import * as THREE from "three";
+import { buildScene, setupRenderer } from "./scene.js";
+const W = 320, H = 240;
+const canvas = document.getElementById("c");
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, preserveDrawingBuffer: true });
+renderer.setSize(W, H, false);
+setupRenderer(THREE, renderer);
+const { scene, camera } = buildScene(THREE, W, H);
+renderer.render(scene, camera);
+const gl = renderer.getContext();
+const px = new Uint8Array(W * H * 4);
+gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px);
+let s = ""; for (let i = 0; i < px.length; i++) s += String.fromCharCode(px[i]);
+window.__pixels = { w: W, h: H, b64: btoa(s) };
+</script></body></html>

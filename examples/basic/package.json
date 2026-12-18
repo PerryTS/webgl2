@@ -1,0 +1,7 @@
+{
+  "name": "webgl2-basic",
+  "private": true,
+  "type": "module",
+  "dependencies": { "@perryts/webgl2": "*", "@perryts/webgpu": "*" },
+  "perry": { "allow": { "nativeLibrary": ["@perryts/webgpu"] } }
+}
