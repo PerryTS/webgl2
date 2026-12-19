@@ -85,6 +85,11 @@ export interface WebGL2Options {
 
 /** Thrown for WebGL calls this layer does not do. */
 export class WebGLUnsupportedError extends Error {}
+/** WebIDL's conversion to a `long` (GLint, GLsizei): truncate toward zero, wrap to 32 bits. */
+function toInt(v: number): number {
+  return v | 0;
+}
+
 function unsupported(what: string): never {
   throw new WebGLUnsupportedError(`@perryts/webgl2: ${what} is not supported yet`);
 }
@@ -1935,6 +1940,11 @@ export class WebGL2RenderingContext {
     this.texImage(target, level, internal, w, h, depth, format, type, pixels ?? null, offset ?? 0, false);
   }
   texStorage2D(target: number, levels: number, internal: number, w: number, h: number): void {
+    // GLsizei arguments go through WebIDL's integer conversion, as in a browser: three passes
+    // log2(size) + 1 unrounded.
+    levels = toInt(levels); w = toInt(w); h = toInt(h);
+    if (levels < 1 || w < 1 || h < 1) return this.setError(GL.INVALID_VALUE);
+    if (levels > this.fullLevels(w, h, 1)) return this.setError(GL.INVALID_OPERATION);
     const t = this.boundTexture(target);
     if (!t) return this.setError(GL.INVALID_OPERATION);
     const fmt = texFormat(internal, this.formatOf(internal), this.typeOf(internal), this.features.has("float32-filterable"));
@@ -1943,6 +1953,9 @@ export class WebGL2RenderingContext {
     t.immutable = true;
   }
   texStorage3D(target: number, levels: number, internal: number, w: number, h: number, depth: number): void {
+    levels = toInt(levels); w = toInt(w); h = toInt(h); depth = toInt(depth);
+    if (levels < 1 || w < 1 || h < 1 || depth < 1) return this.setError(GL.INVALID_VALUE);
+    if (levels > this.fullLevels(w, h, target === GL.TEXTURE_3D ? depth : 1)) return this.setError(GL.INVALID_OPERATION);
     const t = this.boundTexture(target);
     if (!t) return this.setError(GL.INVALID_OPERATION);
     const fmt = texFormat(internal, this.formatOf(internal), this.typeOf(internal), this.features.has("float32-filterable"));
