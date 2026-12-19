@@ -173,7 +173,7 @@ export class WebGLFramebuffer {
   deleted = false;
   /** Bumped when an attachment or the draw buffers change. */
   version = 0;
-  cache: { version: number; gens: number[]; target: Target } | null = null;
+  cache: { version: number; atts: Attachment[]; gens: number[]; target: Target } | null = null;
 }
 
 export class WebGLShader {
@@ -250,6 +250,9 @@ interface VertexSlots {
   variant: Variant;
   version: number;
   epoch: number;
+  /** Buffers read through a converted copy, and their generation then. */
+  converted: WebGLBuffer[];
+  gens: number[];
   slots: Slot[];
   key: string;
   buffers: WebGLBuffer[];
@@ -327,7 +330,8 @@ export class WebGLVertexArrayObject {
   deleted = false;
   /** Bumped when an attribute or the element buffer changes. */
   version = 0;
-  cache: VertexSlots | null = null;
+  /** The vertex buffers worked out for each shader variant drawn with this array. */
+  cache: Map<Variant, VertexSlots> = new Map();
   constructor() {
     for (let i = 0; i < 16; i++) {
       this.attribs.push({ enabled: false, buffer: null, size: 4, type: GL.FLOAT, normalized: false, integer: false, stride: 0, offset: 0, divisor: 0 });
@@ -878,23 +882,24 @@ export class WebGL2RenderingContext {
     // The same attachments, none of them made again: the target worked out last time.
     const c = fb.cache;
     if (c && c.version === fb.version) {
+      // The same attachments (a change bumps the version): an array, not the map's iterator.
+      const atts = c.atts;
       let same = true;
-      let i = 0;
-      for (const a of fb.attachments.values()) {
+      for (let i = 0; i < atts.length; i++) {
+        const a = atts[i];
         const g = a.texture ? a.texture.gen : a.renderbuffer ? a.renderbuffer.gen : -1;
         if (c.gens[i] !== g) {
           same = false;
           break;
         }
-        i++;
       }
-      if (same && i === c.gens.length) return c.target;
+      if (same) return c.target;
     }
     const target = this.framebufferTarget(fb, true);
     if (target) {
-      const gens: number[] = [];
-      for (const a of fb.attachments.values()) gens.push(a.texture ? a.texture.gen : a.renderbuffer ? a.renderbuffer.gen : -1);
-      fb.cache = { version: fb.version, gens, target };
+      const atts = [...fb.attachments.values()];
+      const gens = atts.map((a) => (a.texture ? a.texture.gen : a.renderbuffer ? a.renderbuffer.gen : -1));
+      fb.cache = { version: fb.version, atts, gens, target };
     }
     return target;
   }
@@ -2614,15 +2619,22 @@ export class WebGL2RenderingContext {
     }
   }
 
+  /** Have the buffers read through converted copies kept their data? */
+  sameGens(c: VertexSlots): boolean {
+    const bs = c.converted;
+    for (let i = 0; i < bs.length; i++) if (bs[i].gen !== c.gens[i]) return false;
+    return true;
+  }
+
   /** The vertex buffers a variant reads from the bound vertex array: worked out again only when either changed. */
   vertexSlots(v: Variant): VertexSlots {
     const vao = this.vao;
-    const c = vao.cache;
-    if (c && c.variant === v && c.version === vao.version && c.epoch === this.bufEpoch) return c;
+    const c = vao.cache.get(v);
+    if (c && c.version === vao.version && c.epoch === this.bufEpoch && this.sameGens(c)) return c;
     const points = v.points;
     const slots: Slot[] = [];
     const buffers: WebGLBuffer[] = [];
-    let converted = false;
+    const converted: WebGLBuffer[] = [];
     for (const attr of v.attrs) {
       for (let col = 0; col < attr.cols; col++) {
         const loc = attr.location + col;
@@ -2654,7 +2666,7 @@ export class WebGL2RenderingContext {
             stride = conv.stride;
             off = 0;
             format = "float32x4";
-            converted = true;
+            if (!converted.includes(a.buffer)) converted.push(a.buffer);
           } else {
             gpu = a.buffer.gpu;
           }
@@ -2685,9 +2697,9 @@ export class WebGL2RenderingContext {
       }
       key += "|";
     }
-    // A converted attribute follows its buffer's contents: worked out on every draw.
-    const r: VertexSlots = { variant: v, version: vao.version, epoch: converted ? -1 : this.bufEpoch, slots, key, buffers };
-    vao.cache = r;
+    // A converted attribute follows its buffer's contents: worked out again when they change.
+    const r: VertexSlots = { variant: v, version: vao.version, epoch: this.bufEpoch, converted, gens: converted.map((b) => b.gen), slots, key, buffers };
+    vao.cache.set(v, r);
     return r;
   }
 
@@ -2715,27 +2727,33 @@ export class WebGL2RenderingContext {
     }
     if (same) return { group: v.group, layoutKey: v.layoutKey, pl: v.pl };
 
-    const entries: any[] = [{ binding: 0, resource: { buffer: this.ring, offset: 0, size: v.ringSize } }];
+    // The keys first: a group made before needs no views or samplers looked up.
     let layoutKey = "";
     let groupKey = `${v.id}:`;
     for (let i = 0; i < n; i++) {
       const tx = texs[i];
       const tex = this.texScratch[i];
-      const unit = this.unitScratch[i];
       if (this.feedback(tex, t)) return unsupported("sampling a texture that is being drawn into");
       const fmt = tex.fmt!;
       const filterable = fmt.filterable && !fmt.depth;
       const sampleType = tx.shadow ? "depth" : fmt.sample === "depth" ? "unfilterable-float" : fmt.sample === "float" ? (filterable ? "float" : "unfilterable-float") : fmt.sample;
       const samplerType = tx.shadow ? "comparison" : filterable ? "filtering" : "non-filtering";
       layoutKey += `${tx.textureBinding}:${sampleType}:${samplerType};`;
-      entries.push({ binding: tx.textureBinding, resource: this.sampleView(tex, tx.type) });
-      entries.push({ binding: tx.samplerBinding, resource: this.gpuSampler(tex, unit, tx.shadow, filterable) });
       groupKey += `${tex.id}.${tex.gen}.${tex.pgen}.${sig[i * 4 + 3]};`;
     }
     const layout = this.layoutFor(v, layoutKey);
     groupKey += layoutKey;
     let group = this.groups.get(groupKey);
     if (!group) {
+      const entries: any[] = [{ binding: 0, resource: { buffer: this.ring, offset: 0, size: v.ringSize } }];
+      for (let i = 0; i < n; i++) {
+        const tx = texs[i];
+        const tex = this.texScratch[i];
+        const fmt = tex.fmt!;
+        const filterable = fmt.filterable && !fmt.depth;
+        entries.push({ binding: tx.textureBinding, resource: this.sampleView(tex, tx.type) });
+        entries.push({ binding: tx.samplerBinding, resource: this.gpuSampler(tex, this.unitScratch[i], tx.shadow, filterable) });
+      }
       group = deviceCreateBindGroup(this.device, { layout: layout.bgl, entries });
       this.groups.set(groupKey, group);
       for (let i = 0; i < n; i++) this.texScratch[i].groupKeys.push(groupKey);
